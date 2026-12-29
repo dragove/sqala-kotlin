@@ -38,6 +38,7 @@ val result: List<Long?> = db.fetch(counts) // [2]：Ada 有两笔符合条件的
 
 ```text
 Kotlin 源码
+  │ K2 FIR 插件：检查 SQL 专用函数的使用位置、函数引用和直接嵌套的聚合
   │ K2 IR 插件：翻译子句、生成解码器；再跨子句分析，错误定位到源码
   ▼
 普通 Kotlin 构造代码 ── 执行 val、函数和分支 ──► Query<T> / SqlQuery AST
@@ -61,6 +62,10 @@ Kotlin 源码
 `query.render()` 和 `db.fetch(query)` 都先创建计划，不能绕过完整检查。适配器可用 `query.plan()` 取得计划；业务代码不必显式调用它。只有 `fetch` 会准备语句。每次渲染都使用独立的别名计数器和参数列表。
 
 ## 3. 编译器的前端处理与两次 IR 遍历
+
+[`@CompileTimeOnly`](../runtime/src/main/kotlin/sqala/Dsl.kt) 标记必须由插件翻译的调用，不限制翻译后 `Query` 值的传递。未加载插件时，Kotlin 的 `@RequiresOptIn(ERROR)` 默认拒绝这些调用。插件只为安装了检查器的 FIR 会话启用这一个标记；显式 `@OptIn` 不能代替翻译，也不会关闭插件的检查。
+
+[FIR 检查器](../plugin/src/main/kotlin/sqala/plugin/CompileTimeChecker.kt) 按解析后的声明和所属 lambda 判断调用是否合法。例如 `from<User>()` 可以独立构造查询，`join` 必须紧接 `on`，`count()` 不能出现在普通集合或 SQL 的 `filter` 中。内层 SELECT 独立判断聚合层级。IDE 不强制解析其他文件的函数体；片段展开后是否合法、是否还有 SQL 专用调用落入普通 Kotlin 代码，由 IR 再检查。
 
 [前端插件](../plugin/src/main/kotlin/sqala/plugin/FragmentUsage.kt) 按解析后的声明跟踪查询片段的跨文件调用，包括嵌套调用。普通函数不需要 `inline`。为兼容已有代码，仍会对用作查询片段的 `inline` 函数抑制 `NOTHING_TO_INLINE`，不修改模块警告级别或 IDE 检查。
 
@@ -135,8 +140,8 @@ WHERE ((t0."age" >= ?) AND t0."active") AND (t0."age" > ?)
 | `plugin` | [识别 DSL](../plugin/src/main/kotlin/sqala/plugin/Registrar.kt)、[查询和解码器生成](../plugin/src/main/kotlin/sqala/plugin/QueryLowering.kt)、[表达式翻译](../plugin/src/main/kotlin/sqala/plugin/ExpressionLowering.kt)、[静态分析与源码定位](../plugin/src/main/kotlin/sqala/plugin/QueryAnalysis.kt)。只在编译构造查询的模块时加载。 |
 | `runtime` | [AST](../runtime/src/main/kotlin/sqala/Ast.kt)、[计划](../runtime/src/main/kotlin/sqala/QueryPlan.kt)、[渲染](../runtime/src/main/kotlin/sqala/Render.kt)。不依赖 JDBC。 |
 | `jdbc` | [Connection.fetch](../jdbc/src/main/kotlin/sqala/jdbc/Jdbc.kt) 依赖 `runtime`，按顺序绑定参数，关闭 statement 和结果集，不关闭连接或提交事务。 |
-| `examples` | [SQLite 示例](../examples/src/main/kotlin/demo/Main.kt)和[嵌入式 PostgreSQL](../examples/src/test/kotlin/demo/PostgresTest.kt)运行同一组[语义回归](../examples/src/main/kotlin/demo/Semantics.kt)；[编译负例](../examples/src/invalid/Invalid.kt)逐条核对诊断位置与消息。 |
+| `examples` | [SQLite 示例](../examples/src/main/kotlin/demo/Main.kt)和[嵌入式 PostgreSQL](../examples/src/test/kotlin/demo/PostgresTest.kt)运行同一组[语义回归](../examples/src/main/kotlin/demo/Semantics.kt)；分别编译[无插件](../examples/src/withoutPlugin/MissingPlugin.kt)、[FIR](../examples/src/invalidFir/CompileTimeOnly.kt) 和 [IR](../examples/src/invalid/Invalid.kt) 负例，逐条核对诊断位置与消息。 |
 
 从仓库根目录运行 `./gradlew clean check`。新增表达式时同时验证 SQL、参数顺序、执行结果及预期失败阶段。查询片段至少应覆盖独立使用、被复用、被嵌入三种场景。
 
-当前基线是 Kotlin 2.5.0 K2 IR、PostgreSQL 18.7 和 SQLite。诊断在编译时产生，未实现 FIR/IDE 实时提示。检查不读取数据库元数据，假定表映射、空值约束和注解声明的 SQL 函数签名正确，不能排除数据相关错误（如溢出、动态除零）或驱动差异。
+当前基线是 Kotlin 2.5.0 K2、PostgreSQL 18.7 和 SQLite。插件 JAR 声明兼容 IntelliJ IDEA 2026.3（构建号 263），该版本可在编辑器中显示 FIR 诊断；其他版本未验证。检查不读取数据库元数据，假定表映射、空值约束和注解声明的 SQL 函数签名正确，不能排除数据相关错误（如溢出、动态除零）或驱动差异。

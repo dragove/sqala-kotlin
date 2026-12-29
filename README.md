@@ -1,6 +1,6 @@
 # sqala-kotlin · Kotlin SQL DSL
 
-直接用 `from<User>().filter { it.isValid() }` 构造查询，保存、传递或继续组合，最后交给 `db.fetch(query)` 执行。**不需要 `compile` 包装，也不需要先拿到数据库连接。** Kotlin 2.5.0 K2 IR 插件识别查询子句，普通 Kotlin 集合方法不受影响。
+直接用 `from<User>().filter { it.isValid() }` 构造查询，保存、传递或继续组合，最后交给 `db.fetch(query)` 执行。**不需要 `compile` 包装，也不需要先拿到数据库连接。** Kotlin 2.5.0 K2 插件识别查询子句，普通 Kotlin 集合方法不受影响。
 
 **[查询设计：AST 与 Query Plan](docs/architecture.md)** · [19 组 SQL ↔ DSL 对照](SQL示例.md) · [查询定义](examples/src/main/kotlin/demo/UserQueries.kt) · [执行与断言](examples/src/main/kotlin/demo/Main.kt) · [表模型与数据](examples/src/main/kotlin/demo/Database.kt)
 
@@ -63,6 +63,20 @@ val counts = query.sortBy { it.id }.map { u ->
 
 如果在外层投影前加上 `groupBy { it.age }`，同一年龄可能对应多个用户，投影里的子查询不能再任取一个 `u.id`。改为按 `it.id` 分组则合法。外层 `filter` 对应分组前的 WHERE，其中的相关子查询仍可访问原始行。
 
+### 只能在查询中使用的函数
+
+`@CompileTimeOnly` 表示调用必须由插件翻译，不能作为普通 Kotlin 函数执行。可以保存翻译后的查询，但不能保存 DSL 函数引用：
+
+```kotlin
+val grouped = from<User>().groupBy { it.age + 1 }   // 可以稍后再 map
+val sizes = grouped.map { tupleOf(it.age + 1, count()) }
+val n = count()                      // 错误：count 只能用在 SQL 表达式里
+val bad = query.filter { count() > 0 } // 错误：filter 中不能聚合
+val filter = query::filter           // 错误：必须直接调用 filter
+```
+
+普通行表达式不需要加注解。若想把可复用的顶层标量函数限定在查询内，可以显式标记 `@CompileTimeOnly`。`@ScalarFunction` 和 `@AggFunction` 声明的函数已由插件按 SQL 专用函数检查。
+
 ### 编译时指出哪一列不合法
 
 ```kotlin
@@ -96,7 +110,7 @@ Gradle Wrapper 9.6.1，实测 JDK 25。首次运行需要下载 Gradle 和 Maven
 | [jdbc](jdbc/src/main/kotlin/sqala/jdbc/Jdbc.kt) | 提供 `Connection.fetch(query)`、预编译语句、参数绑定和 JDBC 行访问。 |
 | [examples](examples/build.gradle.kts) | 通过 `kotlinCompilerPluginClasspathMain` 加载插件，依赖 `:jdbc` 和 SQLite 驱动。 |
 
-只构造查询的模块依赖 `:runtime`，并像示例一样加载插件。仅执行已构造查询的模块只需依赖 `:jdbc` 和所用驱动；若它还要继续调用 `filter` 等 DSL，也要加载插件。仅引入库不会自动启用编译器插件。
+构造查询的模块依赖 `:runtime`，并像示例一样加载插件。只执行已有查询的模块只需依赖 `:jdbc` 和所用驱动。若 `from` 等调用提示缺少插件，请检查该模块的插件配置并重新同步 Gradle，不要用 `@OptIn` 绕过提示。
 
 ## 与[原始设计](kotlin查询库设计.md)的差异和限制
 
@@ -104,5 +118,5 @@ Gradle Wrapper 9.6.1，实测 JDK 25。首次运行需要下载 Gradle 和 Maven
 - **组合能力**：支持一至三表、`Tuple2/3`。左右连接在 `on` 之后传播可空类型。`map` 后可接 `distinct`、`take`、`drop`。相关子查询通过层级与表位置绑定别名。
 - **行表达式**：每个 lambda 限单表达式，支持算术、比较、逻辑、`in`、区间、空值判断、`?.字段`、`?:`、插值、`@ScalarFunction` 和 `@AggFunction`。
 - **复用行表达式**：使用同一模块内的顶层、非泛型、单表达式函数，返回标量。支持跨文件和嵌套调用，不展开其他模块或依赖 JAR 中的函数体。实参可传整行、直接列、常量或变量。递归和副作用不受支持；需要执行的 Kotlin 计算请先存入 `val` 再传入。封装了 `sum`、`lower` 等 SQL 专用函数的片段只能在 SQL 表达式中调用。
-- **检查**：[负例](examples/src/invalid/Invalid.kt) 在 K2 IR 阶段报错，包含行列号，不是 FIR/IDE 实时诊断。编译器不连接数据库，不验证实际表结构、自定义函数签名、数据约束或数值溢出。
+- **检查**：IntelliJ IDEA 2026.3（构建号 263）加载插件后可直接提示 [DSL 越界调用](examples/src/invalidFir/CompileTimeOnly.kt)。[片段展开与跨子句检查](examples/src/invalid/Invalid.kt) 仍在编译时完成。编译器不连接数据库，不验证实际表结构、自定义函数签名、数据约束或数值溢出。
 - **方言与版本**：使用 PostgreSQL 和 SQLite 验证，SQL 的 NULL、排序和数值语义以数据库为准。暂未实现窗口函数、`ALL/ANY`、`?.let`、`as?`、CTE、集合运算及写操作。插件依赖 Kotlin 2.5.0 内部 API，升级需复测。

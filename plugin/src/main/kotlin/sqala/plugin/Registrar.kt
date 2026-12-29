@@ -55,6 +55,10 @@ internal inline fun isQueryClause(name: String, owner: () -> String): Boolean = 
 
 private val joinOwners = setOf("sqala.Join2", "sqala.Join3")
 private val selectOwners = setOf("sqala.SelectQuery1", "sqala.SelectQuery2", "sqala.SelectQuery3")
+internal val joinConditions = joinOwners.map { "$it.on" }.toSet()
+internal val joins = setOf("sqala.SelectQuery1", "sqala.SelectQuery2").flatMap {
+    listOf("$it.join", "$it.leftJoin", "$it.rightJoin")
+}.toSet()
 
 internal val IrCall.queryClause: String?
     get() = symbol.owner.name.asString().takeIf { isQueryClause(it) { fqName.substringBeforeLast('.') } }

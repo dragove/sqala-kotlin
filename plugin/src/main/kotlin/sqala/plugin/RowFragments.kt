@@ -11,10 +11,16 @@ import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
+import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.visitors.IrTransformer
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import org.jetbrains.kotlin.name.FqName
+
+private val compileTimeOnly = FqName(COMPILE_TIME_ONLY)
+internal fun IrSimpleFunction.isSqlFunction() = sqlName("ScalarFunction") != null || sqlName("AggFunction") != null
+internal fun IrSimpleFunction.isCompileTimeOnly() = hasAnnotation(compileTimeOnly) || isSqlFunction()
 
 // Only copy expressions into SQL call sites. The original declarations, and their
 // ordinary Kotlin calls, keep Kotlin semantics. Index before lowering mutates IR.
@@ -28,10 +34,11 @@ internal class RowFragments(module: IrModuleFragment, tracker: ICFileMappingTrac
             var reusable = false
             for (fn in file.declarations.filterIsInstance<IrSimpleFunction>()) {
                 if (fn.typeParameters.isNotEmpty() || fn.isSuspend || fn.returnType.scalarKind() == null) continue
-                if (fn.sqlName("ScalarFunction") != null || fn.sqlName("AggFunction") != null) continue
+                if (fn.isSqlFunction()) continue
                 val body = fn.body as? IrBlockBody ?: continue
                 val result = body.statements.singleOrNull() as? IrReturn ?: continue
                 bodies[fn] = result.value
+                if (fn.hasAnnotation(compileTimeOnly)) requiresSql += fn
                 if (fn.parameters.isNotEmpty() && !DescriptorVisibilities.isPrivate(fn.visibility)) reusable = true
             }
             // On the first use in a new file there is no previous call edge yet.
@@ -48,8 +55,10 @@ internal class RowFragments(module: IrModuleFragment, tracker: ICFileMappingTrac
                 override fun visitFunctionExpression(expression: IrFunctionExpression) = Unit
                 override fun visitCall(expression: IrCall) {
                     val callee = expression.symbol.owner
-                    if (expression.isSqlMarker() || callee.sqlName("AggFunction") != null ||
-                        callee.sqlName("ScalarFunction") != null) requiresSql += fn
+                    // A query factory can run normally after its clauses are lowered.
+                    if (callee.isCompileTimeOnly() && expression.queryClause == null && expression.fqName !in joins) {
+                        requiresSql += fn
+                    }
                     if (callee in bodies) callers.getOrPut(callee) { mutableListOf() }.add(fn)
                     expression.acceptChildrenVoid(this)
                 }

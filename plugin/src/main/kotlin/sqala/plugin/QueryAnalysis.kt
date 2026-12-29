@@ -19,14 +19,6 @@ private data class Facts(
     val missingEntityDecoder: Boolean = false,
 )
 
-private val markers = setOf(
-    "sqala.Query.asExpr", "sqala.Query.contains", "sqala.asc", "sqala.desc",
-    "sqala.ascNullsFirst", "sqala.descNullsLast", "sqala.like", "sqala.count",
-    "sqala.sum", "sqala.avg", "sqala.min", "sqala.max", "sqala.lower", "sqala.upper"
-)
-
-internal fun IrCall.isSqlMarker() = fqName in markers
-
 internal fun IrCall.stableProperty(): IrProperty? {
     val fn = symbol.owner
     if (fn.parent !is IrFile || fn.origin != IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR) return null
@@ -69,25 +61,37 @@ internal class QueryAnalysis(
 
     fun check(file: IrFile) {
         file.acceptChildrenVoid(object : IrVisitorVoid() {
-            private var inFragment = false
+            private var owner: IrSimpleFunction? = null
+            private var inQuery = false
 
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
 
             override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                val previous = inFragment
-                inFragment = fragments.wasExpanded(declaration)
+                val previous = owner
+                owner = declaration
                 declaration.acceptChildrenVoid(this)
-                inFragment = previous
+                owner = previous
             }
 
             override fun visitCall(expression: IrCall) {
                 if (expression in failed) return
                 val factory = generated[expression]
                 val name = expression.fqName
-                if (!inFragment && (name in markers || fragments.requiresSql(expression.symbol.owner))) {
-                    report(file, expression, "Use ${expression.symbol.owner.name} only inside a SQL lambda")
+                val fn = expression.symbol.owner
+                // Check even runtime parameters nested in generated query factories.
+                // The only legal leftovers are the original bodies of SQL helpers.
+                if (factory == null && (fn.isCompileTimeOnly() || fragments.requiresSql(fn))) {
+                    when {
+                        name in joins -> report(file, expression, "Use on directly after ${fn.name}")
+                        name == "sqala.sqlOnly" && owner?.isSqlFunction() == true -> Unit
+                        owner?.let(fragments::wasExpanded) != true ->
+                            report(file, expression, "Use ${fn.name} only inside a SQL lambda")
+                    }
                 }
-                if (name in joins) report(file, expression, "Use on directly after join")
+                if (inQuery) {
+                    expression.acceptChildrenVoid(this)
+                    return
+                }
                 val terminal = name in terminals
                 val modifier = name in modifiers
                 if (terminal || modifier || factory in queryRoots) {
@@ -105,7 +109,12 @@ internal class QueryAnalysis(
                     }
                     // Child clauses and correlated SELECTs have already been visited
                     // in their correct scopes. Never validate them as standalone roots.
-                    if (factory != null) return
+                    if (factory != null) {
+                        inQuery = true
+                        expression.acceptChildrenVoid(this)
+                        inQuery = false
+                        return
+                    }
                 }
                 expression.acceptChildrenVoid(this)
             }
@@ -215,9 +224,6 @@ internal class QueryAnalysis(
     private companion object {
         val terminals = setOf("sqala.Query.plan", "sqala.Query.render", "sqala.jdbc.fetch")
         val modifiers = setOf("sqala.Query.take", "sqala.Query.drop", "sqala.Query.distinct")
-        val joins = setOf("sqala.SelectQuery1", "sqala.SelectQuery2").flatMap {
-            listOf("$it.join", "$it.leftJoin", "$it.rightJoin")
-        }.toSet()
         val queryRoots = setOf("sqlSelect1", "sqlSelect2", "sqlSelect3", "sqlProject")
     }
 }

@@ -1,6 +1,7 @@
 package sqala
 
 internal val directions = setOf("ASC", "DESC", "ASC NULLS FIRST", "DESC NULLS LAST")
+internal val aggregateClauses = setOf("map", "sortBy", "having")
 internal val functionName = Regex("[a-zA-Z_][a-zA-Z_0-9]*")
 
 internal fun Expr.sortKey(): Expr =
@@ -81,7 +82,7 @@ internal open class QueryValidator {
                 is Expr.Function -> {
                     if (!functionName.matches(e.name)) error(e, "Invalid SQL function name: ${e.name}")
                     if (e.aggregate) {
-                        if (clause !in setOf("map", "sortBy", "having")) {
+                        if (clause !in aggregateClauses) {
                             error(e, "Aggregate ${e.name} is not allowed in $clause")
                         }
                         if (inAggregate) error(e, "Nested aggregate ${e.name} is not allowed")

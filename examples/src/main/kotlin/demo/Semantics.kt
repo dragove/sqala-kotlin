@@ -10,10 +10,18 @@ private fun User.ageGroup() = age / bucket
 private fun User.isSelected() = id in listOf(1, 3)
 private var evaluations = 0
 private fun externalAge() = 21 + evaluations++
+@CompileTimeOnly private fun increment(value: Int) = value + 1
 
 // Run the same regression cases against SQLite and PostgreSQL.
 fun Connection.verifySemantics() {
     val minimum = 20
+    val computed = from<User>().filter { it.id == 1 }.map { increment(it.id) + increment(3) }
+    check(computed.render().params == listOf(1, 3, 1, 1)) { computed.render() }
+    check(fetch(computed) == listOf(6))
+    val summary = from<User>().map { when (val n = count()) { 0L -> -1L; else -> n } }
+    check(fetch(summary) == listOf(4L))
+    val reference = User::isValid
+    check(fetch(from<User>()).filter(reference).map { it.id }.sorted() == listOf(1, 2))
     val valid = from<User>().filter { it.accepted() && above(it.age, minimum) }.map { it.name }
     check(valid.render().params == listOf(18, minimum))
     check(fetch(valid) == listOf("Ada"))

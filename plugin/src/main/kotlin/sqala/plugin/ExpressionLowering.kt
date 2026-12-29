@@ -18,6 +18,7 @@ import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import sqala.aggregateClauses
 import sqala.functionName
 
 internal fun IrType.scalarKind(): String? = when (val fq = classFqName?.asString()) {
@@ -26,10 +27,17 @@ internal fun IrType.scalarKind(): String? = when (val fq = classFqName?.asString
     else -> null
 }
 
-private val directions = mapOf(
+internal val sortDirections = mapOf(
     "sqala.asc" to "ASC", "sqala.desc" to "DESC",
     "sqala.ascNullsFirst" to "ASC NULLS FIRST", "sqala.descNullsLast" to "DESC NULLS LAST"
 )
+
+internal fun aggregateError(name: String, clause: String, enclosing: String?): String? = when {
+    clause !in aggregateClauses -> "Aggregate $name is not allowed in `$clause`"
+    enclosing != null -> "Nested aggregate $name is not allowed inside $enclosing"
+    else -> null
+}
+
 private val binary = mapOf(
     IrStatementOrigin.GT to ">", IrStatementOrigin.GTEQ to ">=",
     IrStatementOrigin.LT to "<", IrStatementOrigin.LTEQ to "<=",
@@ -96,7 +104,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
             if (clause !in setOf("map", "sortBy", "groupBy")) throw SqlError(e, "Unexpected tuple in $clause")
             return op("tuple", *e.arguments.indices.map(::arg).toTypedArray())
         }
-        directions[fq]?.let {
+        sortDirections[fq]?.let {
             if (clause != "sortBy") throw SqlError(e, "Use $name only in sortBy")
             return op(it, arg(0))
         }
@@ -108,10 +116,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
                 throw SqlError(e, "PostgreSQL does not support $function(Boolean); use BOOL_AND or BOOL_OR")
             }
             if (aggregate != null) {
-                if (clause !in setOf("map", "having", "sortBy")) {
-                    throw SqlError(e, "Aggregate $name is not allowed in `$clause`")
-                }
-                if (enclosingAggregate != null) throw SqlError(e, "Nested aggregate $name is not allowed inside $enclosingAggregate")
+                aggregateError(name, clause, enclosingAggregate)?.let { throw SqlError(e, it) }
                 enclosingAggregate = name
             }
             val args = e.arguments.indices.map { index ->
@@ -323,9 +328,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
         e.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
             override fun visitCall(expression: IrCall) {
-                if (expression.isSqlMarker() || q.fragments.requiresSql(expression.symbol.owner) || expression.queryClause != null ||
-                    expression.symbol.owner.sqlName("AggFunction") != null ||
-                    expression.symbol.owner.sqlName("ScalarFunction") != null) {
+                if (expression.symbol.owner.isCompileTimeOnly() || q.fragments.requiresSql(expression.symbol.owner)) {
                     throw SqlError(expression, "SQL expressions cannot be evaluated as Kotlin parameters")
                 }
                 expression.acceptChildrenVoid(this)

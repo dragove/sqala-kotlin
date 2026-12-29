@@ -4,16 +4,11 @@ import sqala.jdbc.fetch
 data class A(val x: Int, val y: String)
 data class B(val x: Int, val flag: Boolean)
 
-val aggregateInFilter = from<A>().filter { count() > 1 } // error@44: Aggregate count is not allowed in `filter`
-val nestedAggregate = from<A>().map { count(max(it.x)) } // error@45: Nested aggregate max is not allowed
 val unsupportedMethod = from<A>().filter { it.y.startsWith("a") } // error@49: Unsupported row expression in `filter`
-val badSort = from<A>().map { it.x.desc() } // error@36: Use desc only in sortBy
 
 fun byId(id: Int) = from<A>().filter { it.x == id }
 val invalidCapture = from<A>().map { outer -> byId(outer.x).map { count() }.asExpr() } // error@52: Row reference escaped into Kotlin code
 
-val aggregateInOn = from<A>().join<B>().on { a, _ -> count(a.x) > 0 } // error@54: Aggregate count is not allowed in `on`
-val aggregateInGroup = from<A>().groupBy { sum(it.x) } // error@44: Aggregate sum is not allowed in `groupBy`
 val constantKey = from<A>().groupBy { 10 } // error@39: groupBy must reference a column of this query
 val mixed = from<A>().map { tupleOf(count(), it.x) } // error@49: Column x in map must appear in groupBy
 val wrapped = from<A>().map { count() + it.x } // error@44: Column x in map must appear in groupBy
@@ -55,9 +50,6 @@ fun branch(flag: Boolean): Query<Int> {
     return result.map { it.x } // error@28: Column x in map must appear in groupBy
 }
 
-val outside = ids.asExpr() // error@19: Use asExpr only inside a SQL lambda
-val standaloneCount = count() // error@23: Use count only inside a SQL lambda
-val unfinished = from<A>().leftJoin<B>() // error@28: Use on directly after join
 val expressionAsParameter = from<A>().map { count().toInt() } // error@45: SQL expressions cannot be evaluated as Kotlin parameters
 val invalidSource = from<Int>() // error@21: Expected a table model, not a scalar type
 val mixedList = from<A>().filter { it.x in listOf<Any>(1, "2") } // error@44: IN requires a list of the same scalar type
@@ -84,6 +76,10 @@ val helperInWhere = from<A>().filter { it.total() == null } // error@43: Aggrega
 val inWhere = from<A>().filter { it.hasTotal() } // error@37: Aggregate sum is not allowed in `filter`
 val nestedSum = from<A>().map { count(it.total()) } // error@42: Nested aggregate sum is not allowed inside count
 val standalone = A(1, "a").hasTotal() // error@28: Use hasTotal only inside a SQL lambda
+fun rowCount() = count()
+val allowedCount = from<A>().map { rowCount() }
+val hiddenCount = from<A>().map { ids.drop(rowCount().toInt()).take(1).asExpr() } // error@44: Use rowCount only inside a SQL lambda
+val escapedHelper = A::total // error@21: Use total only inside a SQL lambda
 val recurse = from<A>().filter { it.recursive() } // error@37: Recursive SQL helper recursive
 val mutual = from<A>().filter { it.first() } // error@36: Recursive SQL helper first
 val statements = from<A>().filter { it.logged() } // error@40: SQL helper logged must be a visible
