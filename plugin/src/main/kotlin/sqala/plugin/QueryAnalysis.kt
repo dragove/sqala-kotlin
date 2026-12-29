@@ -27,12 +27,19 @@ private val markers = setOf(
 
 internal fun IrCall.isSqlMarker() = fqName in markers
 
+internal fun IrCall.stableProperty(): IrProperty? {
+    val fn = symbol.owner
+    if (fn.parent !is IrFile || fn.origin != IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR) return null
+    return fn.correspondingPropertySymbol?.owner?.takeUnless { it.isVar || it.isDelegated }
+}
+
 /**
  * Interpret only the small set of AST constructors emitted by this plugin.
  * No user code runs here. A parameter is a literal, a stable symbol, or an
  * opaque occurrence. Locations use identity, SQL keys use structural equality.
  */
 internal class QueryAnalysis(
+    val fragments: RowFragments,
     private val report: (IrFile, IrElement, String) -> Unit
 ) : QueryValidator() {
     val generated = IdentityHashMap<IrCall, String>()
@@ -62,22 +69,22 @@ internal class QueryAnalysis(
 
     fun check(file: IrFile) {
         file.acceptChildrenVoid(object : IrVisitorVoid() {
-            private var inline = false
+            private var inFragment = false
 
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
 
             override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                val previous = inline
-                inline = declaration.isInline
+                val previous = inFragment
+                inFragment = fragments.wasExpanded(declaration)
                 declaration.acceptChildrenVoid(this)
-                inline = previous
+                inFragment = previous
             }
 
             override fun visitCall(expression: IrCall) {
                 if (expression in failed) return
                 val factory = generated[expression]
                 val name = expression.fqName
-                if (!inline && name in markers) {
+                if (!inFragment && (name in markers || fragments.requiresSql(expression.symbol.owner))) {
                     report(file, expression, "Use ${expression.symbol.owner.name} only inside a SQL lambda")
                 }
                 if (name in joins) report(file, expression, "Use on directly after join")
@@ -164,12 +171,6 @@ internal class QueryAnalysis(
         if ((name == "take" || name == "drop") && e.fqName in modifiers && (intValue(e.arg(1)) ?: 0) < 0) {
             throw SqlError(e.arg(1), "$name requires a non-negative argument")
         }
-    }
-
-    private fun IrCall.stableProperty(): IrProperty? {
-        val fn = symbol.owner
-        if (fn.parent !is IrFile || fn.origin != IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR) return null
-        return fn.correspondingPropertySymbol?.owner?.takeUnless { it.isVar || it.isDelegated }
     }
 
     private fun intValue(e: IrExpression): Int? = when (e) {

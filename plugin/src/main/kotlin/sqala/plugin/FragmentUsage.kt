@@ -37,20 +37,20 @@ import org.jetbrains.kotlin.types.ConstantValueKind
 
 internal class SqalaFirRegistrar(private val tracker: ICFileMappingTracker?) : FirExtensionRegistrar() {
     override fun ExtensionRegistrarContext.configurePlugin() {
-        +{ session: FirSession -> InlineWarnings(session, tracker) }
+        +{ session: FirSession -> FragmentCheckers(session, tracker) }
     }
 }
 
-private class InlineWarnings(session: FirSession, tracker: ICFileMappingTracker?) : FirAdditionalCheckersExtension(session) {
+private class FragmentCheckers(session: FirSession, tracker: ICFileMappingTracker?) : FirAdditionalCheckersExtension(session) {
     override val declarationCheckers = object : DeclarationCheckers() {
-        override val fileCheckers = setOf(InlineFragments(session, tracker))
+        override val fileCheckers = setOf(FragmentUsage(session, tracker))
     }
 }
 
-// K2 reads @Suppress before running function checkers, well before IR lowering.
-// Only touch the declaration being checked, never the module's warning settings.
+// Track both ends of a cross-file call, including mixed inline/non-inline chains.
+// K2 also reads @Suppress before running function checkers, well before IR lowering.
 @OptIn(DirectDeclarationsAccess::class)
-private class InlineFragments(
+private class FragmentUsage(
     private val session: FirSession,
     private val tracker: ICFileMappingTracker?,
 ) : FirFileChecker(MppCheckerKind.Common) {
@@ -59,8 +59,10 @@ private class InlineFragments(
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(declaration: FirFile) {
         if (session.firProvider.isPhasedFirAllowed) return // Don't force lazy IDE bodies.
+        // Even a file with no inline declarations may call a helper in another file.
+        val fragments = used
         for (fn in declaration.declarations) {
-            if (fn is FirNamedFunction && fn.isInline && fn in used) suppressInlineWarning(fn)
+            if (fn is FirNamedFunction && fn.isInline && fn in fragments) suppressInlineWarning(fn)
         }
     }
 
@@ -69,7 +71,7 @@ private class InlineFragments(
         val files = provider.symbolProvider.symbolNamesProvider.getPackageNames().orEmpty()
             .flatMap { provider.getFirFilesByPackage(FqName(it)) }
         val candidates = files.asSequence().flatMap { it.declarations }.filterIsInstance<FirNamedFunction>()
-            .filter { it.isInline && it.typeParameters.isEmpty() && it.body?.statements?.singleOrNull() is FirReturnExpression }
+            .filter { it.typeParameters.isEmpty() && it.body?.statements?.singleOrNull() is FirReturnExpression }
             .associateBy { it.symbol }
         if (candidates.isEmpty()) return emptySet()
         val fragments = mutableSetOf<FirNamedFunction>()
@@ -81,6 +83,7 @@ private class InlineFragments(
 
             private fun mark(call: FirFunctionCall?, expand: Boolean) {
                 val fragment = candidates[call?.target()] ?: return
+                if (!expand && !fragment.isInline) return // A query factory needs no body substitution.
                 val source = provider.getFirCallableContainerFile(fragment.symbol)
                 if (source != null && source !== caller) {
                     crossFile += source
@@ -106,8 +109,6 @@ private class InlineFragments(
                 (calleeReference as? FirResolvedNamedReference)?.resolvedSymbol as? FirNamedFunctionSymbol
         }
         files.forEach { it.accept(UsageVisitor(it), false) }
-        // The diagnostic needs the call site, and IR expansion needs the body.
-        // Keep both visible on incremental builds, but don't pin same-file uses.
         crossFile.forEach { file ->
             file.sourceFile?.path?.let { tracker?.recordSourceReferencedByCompilerPlugin(File(it)) }
         }

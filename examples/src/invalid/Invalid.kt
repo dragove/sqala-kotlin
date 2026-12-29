@@ -80,7 +80,17 @@ val invalidName = from<A>().map { custom(it.x) } // error@35: Invalid SQL functi
 
 val acrossFiles = byY.map { it.x } // error@32: Column x in map must appear in groupBy
 val expanded = from<A>().groupBy { it.x }.map { it.label() } // error@52: Column y in map must appear in groupBy
-val inlineInWhere = from<A>().filter { it.total() == null } // error@43: Aggregate sum is not allowed in `filter`
+val helperInWhere = from<A>().filter { it.total() == null } // error@43: Aggregate sum is not allowed in `filter`
+val inWhere = from<A>().filter { it.hasTotal() } // error@37: Aggregate sum is not allowed in `filter`
+val nestedSum = from<A>().map { count(it.total()) } // error@42: Nested aggregate sum is not allowed inside count
+val standalone = A(1, "a").hasTotal() // error@28: Use hasTotal only inside a SQL lambda
+val recurse = from<A>().filter { it.recursive() } // error@37: Recursive SQL helper recursive
+val mutual = from<A>().filter { it.first() } // error@36: Recursive SQL helper first
+val statements = from<A>().filter { it.logged() } // error@40: SQL helper logged must be a visible
+val sideEffect = from<A>().filter { it.unsafe() } // error@40: SQL helper tick must be a visible
+val badArg = from<A>().filter { it.moreThan(tick()) } // error@45: Pass a row, column, constant or variable to moreThan
+val badGetter = from<A>().filter { it.withGetter() } // error@39: Cannot translate changing inside a SQL helper
+val badList = from<A>().filter { it.withList() } // error@37: Pass the list as a parameter to the SQL helper
 val suffixed = from<A>().groupBy { it.x }.take(1) // error@39: Use map to project grouping keys
 val multiRowAfterDrop = from<A>().map { ids.drop(1).asExpr() } // error@53: asExpr requires take(1)
 val negativeInner = from<A>().map { ids.take(-1).asExpr() } // error@46: take requires a non-negative argument

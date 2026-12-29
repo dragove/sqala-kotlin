@@ -13,7 +13,6 @@ import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.expressions.impl.IrFunctionExpressionImpl
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.types.*
-import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.getAnnotation
 import org.jetbrains.kotlin.ir.util.primaryConstructor
 import org.jetbrains.kotlin.ir.util.properties
@@ -34,7 +33,7 @@ internal fun IrCall.arg(index: Int): IrExpression =
 // Transform only the query-building part. Normal Kotlin locals and branches stay intact.
 internal class QueryLowering(
     private val context: IrPluginContext,
-    private val file: IrFile,
+    val file: IrFile,
     root: IrCall,
     private val analysis: QueryAnalysis
 ) : IrTransformer<Unit>() {
@@ -49,25 +48,7 @@ internal class QueryLowering(
         return code
     }
 
-    // K2's regular inliner runs later. Only expand simple, visible fragments here.
-    // Do not duplicate calls with side effects when substituting an argument twice.
-    fun inlineFragment(call: IrCall): IrExpression? {
-        val fn = call.symbol.owner
-        if (!fn.isInline || fn.parent !is IrFile || fn.typeParameters.isNotEmpty()) return null
-        val statements = (fn.body as? IrBlockBody)?.statements
-        val value = (statements?.singleOrNull() as? IrReturn)?.value ?: return null
-        val bindings = fn.parameters.mapIndexed { index, p ->
-            val arg = call.arg(index)
-            if (arg !is IrConst && arg !is IrGetValue) {
-                throw SqlError(arg, "Bind this inline argument to a val first")
-            }
-            p.symbol to arg
-        }.toMap()
-        return value.deepCopyWithSymbols(file).transform(object : IrTransformer<Unit>() {
-            override fun visitGetValue(expression: IrGetValue, data: Unit): IrExpression =
-                bindings[expression.symbol]?.deepCopyWithSymbols(file) ?: expression
-        }, Unit)
-    }
+    val fragments get() = analysis.fragments
 
     fun field(symbol: IrValueSymbol, name: String): IrExpression? {
         for (i in scopes.indices.reversed()) {

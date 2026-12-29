@@ -5,9 +5,31 @@ import sqala.*
 import sqala.jdbc.fetch
 
 private val bucket = 10
+private inline fun User.accepted() = isValid()
+private fun User.ageGroup() = age / bucket
+private fun User.isSelected() = id in listOf(1, 3)
+private var evaluations = 0
+private fun externalAge() = 21 + evaluations++
 
 // Run the same regression cases against SQLite and PostgreSQL.
 fun Connection.verifySemantics() {
+    val minimum = 20
+    val valid = from<User>().filter { it.accepted() && above(it.age, minimum) }.map { it.name }
+    check(valid.render().params == listOf(18, minimum))
+    check(fetch(valid) == listOf("Ada"))
+    val sales = from<User>().join<Order>().on { u, o -> o.belongsTo(u) }
+        .groupBy { u, _ -> u.id }.having { _, o -> o.hasSales() }
+        .sortBy { u, _ -> u.id }.map { u, o -> tupleOf(u.id, o.total(), orderCount()) }
+    check(fetch(sales) == listOf(tupleOf(1, 120L, 2L), tupleOf(2, 15L, 1L), tupleOf(3, 90L, 1L)))
+    val totals = from<User>().sortBy { it.id }.map { u ->
+        from<Order>().filter { it.belongsTo(u) }.map { it.total() }.asExpr()
+    }
+    check(fetch(totals) == listOf(120L, 15L, 90L, null))
+    check(fetch(from<User>().filter { it.isSelected() }.sortBy { it.id }.map { it.name }) == listOf("Ada", "Cai"))
+    evaluations = 0
+    val withParameter = from<User>().filter { it.age >= externalAge() }
+    check(withParameter.render().params == listOf(21) && evaluations == 1)
+
     val grouped = from<Order>().groupBy { it.userId }
     val sizes = grouped.sortBy { it.userId }.map { tupleOf(it.userId + 1, count()) }
     check(fetch(sizes) == listOf(tupleOf(2, 2L), tupleOf(3, 1L), tupleOf(4, 1L)))
@@ -17,8 +39,8 @@ fun Connection.verifySemantics() {
         .map { tupleOf(lower(it.name), count()) }
     check(fetch(nameGroups).first() == tupleOf("ada", 1L))
 
-    val byBucket = from<User>().groupBy { it.age / bucket }.sortBy { (it.age / bucket).desc() }
-        .map { tupleOf(it.age / bucket, count()) }
+    val byBucket = from<User>().groupBy { it.ageGroup() }.sortBy { it.ageGroup().desc() }
+        .map { tupleOf(it.ageGroup(), count()) }
     check(byBucket.render().params == listOf(bucket))
     check(fetch(byBucket) == listOf(tupleOf(4, 1L), tupleOf(3, 1L), tupleOf(1, 2L)))
     val distinctBuckets = from<User>().sortBy { it.age / 10 }.map { it.age / 10 }.distinct()

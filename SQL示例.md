@@ -309,16 +309,16 @@ WHERE (t0."name" = ?)
 结果：[]
 ```
 
-## 14 · 复用 inline 查询和谓词
+## 14 · 用普通函数复用查询和谓词
 
-`olderThan` 是行表达式，需要展开函数体；返回查询的 `allUsers` 则不要求内联，也可以像用例 08 的 `activeUsers()` 一样用普通函数。插件会自动抑制这两个函数的 `NOTHING_TO_INLINE` 编译警告。
+`allUsers()` 是构造查询的普通 Kotlin 函数。`olderThan` 接收尚未读取的行，插件会在 `filter` 处把它的函数体翻译为 SQL。两者都不需要 `inline`。
 
 ```kotlin
-private inline fun allUsers() = from<User>()
+private fun allUsers() = from<User>()
 
-private inline fun olderThan(u: User, age: Int) = u.age > age
+private fun olderThan(u: User, age: Int) = u.age > age
 
-val inlineQuery = allUsers().filter { olderThan(it, 30) }.sortBy { it.id }.map { it.name }
+val olderNames = allUsers().filter { olderThan(it, 30) }.sortBy { it.id }.map { it.name }
 ```
 
 ```sql
@@ -434,8 +434,8 @@ WHERE ((t0."name" >= ?) AND (NOT (t0."id" IN (?))))
 基础查询可在顶层定义，随后多处派生。`db.fetch(query)` 可直接读取 `List<User>`；下方展示带排序的 `db.fetch(ordered)`。`query` 本身不会被追加排序。
 
 ```kotlin
-inline fun User.isAdult() = age >= 18
-inline fun User.isValid() = isAdult() && active
+fun User.isAdult() = age >= 18
+fun User.isValid() = isAdult() && active
 
 val query = from<User>().filter { it.isValid() }
 val ordered = query.sortBy { it.id }

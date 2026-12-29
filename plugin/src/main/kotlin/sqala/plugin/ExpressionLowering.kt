@@ -2,10 +2,13 @@
 
 package sqala.plugin
 
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.builders.irBoolean
 import org.jetbrains.kotlin.ir.builders.irString
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrFile
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
@@ -42,9 +45,11 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
     private fun op(kind: String, vararg args: IrExpression) =
         q.runtime("sqlOp", ir.irString(kind), rest = args.toList())
 
-    private var inlineSite: IrCall? = null
+    private val expanding = mutableSetOf<IrSimpleFunction>()
+    private var fragmentSite: IrCall? = null
+    private var expansions = 0
 
-    fun translate(e: IrExpression): IrExpression = q.locate(expression(e), inlineSite ?: e)
+    fun translate(e: IrExpression): IrExpression = q.locate(expression(e), fragmentSite ?: e)
 
     private fun expression(e: IrExpression): IrExpression = when (e) {
         is IrConst -> if (e.value == null) op("NULL") else bind(e)
@@ -79,7 +84,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
                 val column = getter.sqlName("Column")
                 q.field(row.symbol, column ?: getter.name.asString())?.let { field ->
                     if (column == null && fn.origin != IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR && fn.body != null) {
-                        throw SqlError(e, "Computed property ${getter.name} is not a column; use an inline expression")
+                        throw SqlError(e, "Computed property ${getter.name} is not a column; use a row helper")
                     }
                     if (column != null && (column.isEmpty() || '\u0000' in column)) throw SqlError(e, "Invalid SQL column name")
                     if (e.type.scalarKind() == null) throw SqlError(e, "Unsupported SQL column type for ${getter.name}")
@@ -121,6 +126,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
         when {
             fq == "sqala.like" -> return op("LIKE", arg(0), arg(1))
             fq == "sqala.Query.asExpr" -> {
+                if (fragmentSite != null) throw SqlError(e, "Write subqueries directly in the SQL lambda")
                 if (e.type.scalarKind() == null) throw SqlError(e, "A subquery must project one scalar column with map")
                 return q.runtime("sqlSubquery", q.lower(e.arg(0)), ir.irBoolean(true))
             }
@@ -152,18 +158,54 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
             }
             return op(operator, arg(0), arg(1))
         }
-        q.inlineFragment(e)?.let {
-            val previous = inlineSite
-            inlineSite = previous ?: e
-            try {
-                return translate(it)
-            } catch (error: SqlError) {
-                throw SqlError(e, error.message.orEmpty())
-            } finally {
-                inlineSite = previous
-            }
+        if (fn.parent is IrFile && fn.correspondingPropertySymbol == null &&
+            (fragmentSite != null || q.fragments.requiresSql(fn) || e.arguments.any { it != null && isRowInput(it) })) {
+            return expand(e)
+        }
+        // A parameter in the SQL lambda may be computed in Kotlin. A call hidden
+        // in a substituted body must not be executed, moved or duplicated.
+        if (fragmentSite != null && !isStableValue(e)) {
+            val label = fn.correspondingPropertySymbol?.owner?.name ?: fn.name
+            throw SqlError(e, "Cannot translate $label inside a SQL helper; pass a value instead")
         }
         return bind(e)
+    }
+
+    private fun isStableValue(e: IrExpression): Boolean = when (e) {
+        is IrConst, is IrGetValue -> true
+        is IrCall -> e.stableProperty()?.let {
+            it.parent === q.file || !DescriptorVisibilities.isPrivate(it.visibility)
+        } == true
+        else -> false
+    }
+
+    private fun isRowInput(e: IrExpression): Boolean = when (e) {
+        is IrGetValue -> q.isRow(e.symbol) || e.symbol in locals
+        is IrCall -> e.origin == IrStatementOrigin.GET_PROPERTY &&
+            (e.arguments.firstOrNull() as? IrGetValue)?.let { q.isRow(it.symbol) } == true
+        else -> false
+    }
+
+    private fun expand(call: IrCall): IrExpression {
+        val fn = call.symbol.owner
+        if (!expanding.add(fn)) throw SqlError(call, "Recursive SQL helper ${fn.name} is not supported")
+        // Bound both long chains and exponential expansion of repeated helper calls.
+        if (expanding.size > 64 || ++expansions > 1024) throw SqlError(call, "SQL helper expansion is too large")
+        val previous = fragmentSite
+        try {
+            val body = q.fragments.substitute(call, q.file) { arg ->
+                isStableValue(arg) || (arg is IrCall && isRowInput(arg) &&
+                    arg.symbol.owner.origin == IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR)
+            }
+            fragmentSite = previous ?: call
+            return translate(body)
+        } catch (error: SqlError) {
+            if (fragmentSite == null) throw error
+            throw SqlError(call, error.message.orEmpty())
+        } finally {
+            fragmentSite = previous
+            expanding.remove(fn)
+        }
     }
 
     // PostgreSQL needs at least one text operand for ||. Kotlin string templates
@@ -200,6 +242,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
             collection is IrCall && collection.origin == IrStatementOrigin.RANGE ->
                 op("BETWEEN", element, translate(collection.arg(0)), translate(collection.arg(1)))
             e.fqName == "sqala.Query.contains" -> {
+                if (fragmentSite != null) throw SqlError(e, "Write subqueries directly in the SQL lambda")
                 if (e.arg(1).type.scalarKind() == null) throw SqlError(e, "IN requires a scalar column")
                 val query = q.runtime("sqlSubquery", q.lower(collection), ir.irBoolean(false))
                 op("inQuery", element, q.locate(query, e))
@@ -209,10 +252,23 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
                 if (kind == null || kind != e.arg(1).type.scalarKind()) {
                     throw SqlError(collection, "IN requires a list of the same scalar type as the tested expression")
                 }
+                if (fragmentSite != null && !isStableValue(collection) && !isLiteralList(collection)) {
+                    throw SqlError(collection, "Pass the list as a parameter to the SQL helper")
+                }
                 checkExternal(collection)
                 q.runtime("sqlIn", element, collection)
             }
             else -> throw SqlError(e, "Expected a list, a closed range, or a projected query after in")
+        }
+    }
+
+    private fun isLiteralList(e: IrExpression): Boolean {
+        if (e !is IrCall || e.fqName != "kotlin.collections.listOf") return false
+        return e.arguments.all { arg ->
+            when (arg) {
+                is IrVararg -> arg.elements.all { it is IrExpression && isStableValue(it) }
+                else -> arg != null && isStableValue(arg)
+            }
         }
     }
 
@@ -267,7 +323,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
         e.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
             override fun visitCall(expression: IrCall) {
-                if (expression.isSqlMarker() || expression.queryClause != null ||
+                if (expression.isSqlMarker() || q.fragments.requiresSql(expression.symbol.owner) || expression.queryClause != null ||
                     expression.symbol.owner.sqlName("AggFunction") != null ||
                     expression.symbol.owner.sqlName("ScalarFunction") != null) {
                     throw SqlError(expression, "SQL expressions cannot be evaluated as Kotlin parameters")

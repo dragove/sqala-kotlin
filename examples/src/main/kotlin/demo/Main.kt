@@ -7,9 +7,9 @@ import sqala.jdbc.fetch
 
 fun activeUsers() = from<User>().filter { it.active == true }
 
-private inline fun allUsers() = from<User>()
+private fun allUsers() = from<User>()
 
-private inline fun olderThan(u: User, age: Int) = u.age > age
+private fun olderThan(u: User, age: Int) = u.age > age
 
 fun search(minAge: Int?, ids: List<Int>): Query<Contact> {
     val base = activeUsers().filter { it.id in ids }
@@ -88,8 +88,8 @@ fun verifyQueries(db: Connection) {
     db.verify("13 untrusted value", literal)
     check(input !in literal.render().sql && literal.render().params == listOf(input))
 
-    val inlineQuery = allUsers().filter { olderThan(it, 30) }.sortBy { it.id }.map { it.name }
-    db.verify("14 inline query and predicate", inlineQuery, "Ada", "Cai")
+    val olderNames = allUsers().filter { olderThan(it, 30) }.sortBy { it.id }.map { it.name }
+    db.verify("14 reusable query and predicate", olderNames, "Ada", "Cai")
 
     val tier = from<Order>().sortBy { it.id }.map { o ->
         when (o.amount / 10) {
@@ -124,7 +124,7 @@ fun verifyQueries(db: Connection) {
     check(baseSql.params == listOf(18))
     check(users.filter { it.isValid() } == users) // Ordinary Kotlin collections are untouched.
     val validNames = query.sortBy { it.id }.map { it.name }
-    db.verify("19 nested inline extensions", query.sortBy { it.id }, ada, bob)
+    db.verify("19 nested extensions", query.sortBy { it.id }, ada, bob)
 
     fun ageGroup(over30: Boolean) =
         if (over30) query.filter { it.age > 30 } else query.filter { it.age <= 30 }

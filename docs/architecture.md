@@ -11,8 +11,8 @@
 ```kotlin
 import sqala.*
 
-inline fun User.isAdult() = age >= 18
-inline fun User.isValid() = isAdult() && active
+fun User.isAdult() = age >= 18
+fun User.isValid() = isAdult() && active
 
 val query = from<User>().filter { it.isValid() }
 val older = query.filter { it.age > 30 }
@@ -62,9 +62,11 @@ Kotlin 源码
 
 ## 3. 编译器的前端处理与两次 IR 遍历
 
-Kotlin 在 FIR 阶段就会报告 `NOTHING_TO_INLINE`，等到 IR 展开查询时再处理已经太晚。[前端插件](../plugin/src/main/kotlin/sqala/plugin/InlineWarnings.kt) 按解析后的调用关系识别本轮编译中用作查询片段的顶层内联函数，包括嵌套调用和直接作为查询子句接收者的工厂。它只对这些声明补充该项警告的抑制，不修改源文件或模块警告级别。普通集合上的同名调用不触发此行为。此处理面向编译器，不控制 IDE 检查。
+[前端插件](../plugin/src/main/kotlin/sqala/plugin/FragmentUsage.kt) 按解析后的声明跟踪查询片段的跨文件调用，包括嵌套调用。普通函数不需要 `inline`。为兼容已有代码，仍会对用作查询片段的 `inline` 函数抑制 `NOTHING_TO_INLINE`，不修改模块警告级别或 IDE 检查。
 
-跨文件复用时，判断警告需要看到调用方，展开表达式需要看到定义。插件会把涉及的文件登记给 Kotlin 增量编译器，因此后续增量构建可能会多编译这些文件。同文件使用无需登记。
+[行表达式索引](../plugin/src/main/kotlin/sqala/plugin/RowFragments.kt) 在 IR 改写前收集函数体。调用依赖当前行，或封装了 `sum`、`lower` 等 SQL 专用函数时，插件在调用处替换形参并翻译表达式，原函数不变。聚合、分组等检查仍使用调用处的子句和行作用域。仅计算外部参数的普通 Kotlin 调用不会被展开。
+
+跨文件复用需要同时看到定义和调用方。插件会把关联文件登记给 Kotlin 增量编译器。为支持另一个文件**首次**引用已有函数，也会登记含有可跨文件访问、带参数且返回标量的候选函数的文件。因此一次增量构建可能多编译这些文件。
 
 IR 插件按解析后的声明识别 `sqala.from` 和查询类型上的 `filter`、`map`、`on` 等方法，不匹配普通集合上的同名调用。以 `older` 为例，插件生成的代码等价于下面的运行时调用：
 
@@ -80,7 +82,7 @@ val older = sqlSelect1(query, "filter",
 分析会跟踪不可变局部变量、可见的属性初始化器、简单单返回值函数及 `if` / `when` 的各个候选查询。递归、可变引用、形参、不可见的函数体或超过 64 个候选形状的组合按未知来源处理，不做任意函数求值或路径可达性证明。动态 `take(n)` 不假定 `n` 是 1。每条实际构造出的查询仍必须通过 `QueryPlan`。
 
 - **复用查询**：返回 `SelectQuery1<User>` 的普通函数可以继续追加条件。显式声明为 `Query<User>` 会隐藏 `filter` 等构造方法，适合只读和执行边界。
-- **复用行表达式**：`isValid()` 和 `isAdult()` 可以和查询写在同一模块的不同文件中。插件只展开本次编译可见的顶层、非泛型、单表达式 `inline` 函数，不从其他模块或依赖 JAR 中还原函数体。实参限常量或变量。
+- **复用行表达式**：同一模块的顶层、非泛型函数可以跨文件复用，函数体必须是能翻译为 SQL 的单个标量表达式。实参限整行、直接列、常量或变量，避免重复执行传入的计算。递归或无法翻译的调用会在编译期报错；子查询直接写在查询 lambda 中。插件不从其他模块或依赖 JAR 中还原函数体。
 - **区分值与列**：外部 Kotlin 值在构造查询时求值，作为参数绑定；`u.id` 代表尚未读取的列。把它传给普通 Kotlin 工厂 `byId(u.id)` 会在编译期报错，应在可见 `u` 的查询子句中补上关联条件。
 
 ## 4. 相关子查询：先记位置，后分配别名

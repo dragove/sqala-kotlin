@@ -12,8 +12,8 @@ import sqala.*
 @Table("users")
 data class User(val id: Int, val name: String, val age: Int, val active: Boolean, val nick: String?)
 
-inline fun User.isAdult() = age >= 18
-inline fun User.isValid() = isAdult() && active
+fun User.isAdult() = age >= 18
+fun User.isValid() = isAdult() && active
 
 val query = from<User>().filter { it.isValid() }
 val names = query.sortBy { it.id }.map { it.name }
@@ -44,7 +44,7 @@ fun search(minAge: Int?): Query<String> {
 }
 ```
 
-查询外层的 `if` / `when` 是普通 Kotlin 分支，决定是否添加条件；行表达式里的 `if` / `when` 则翻译成 SQL `CASE`。普通查询函数不需要 `inline`；要在行表达式里像 `isValid()` 那样复用谓词，使用插件可读到函数体的顶层 `inline` 函数，支持嵌套调用。
+查询外层的 `if` / `when` 是普通 Kotlin 分支，决定是否添加条件；行表达式里的 `if` / `when` 则翻译成 SQL `CASE`。查询和行表达式都能用普通函数复用，不需要 `inline` 或额外注解。上面的 `isValid()` 在查询里展开为 SQL，在 `users.filter { it.isValid() }` 这样的 Kotlin 集合操作中仍按原函数执行。
 
 ### 复用查询与相关子查询
 
@@ -103,6 +103,6 @@ Gradle Wrapper 9.6.1，实测 JDK 25。首次运行需要下载 Gradle 和 Maven
 - **读取结果**：单表 `SELECT *` 支持非泛型、主构造器可访问且参数均为基础标量的 data class，按列名读取，支持 `@Table`、`@Column`。显式投影可嵌套 `tupleOf` 和提供全部参数的 data class，按 SELECT 列序还原，不用反射。多表查询请先 `map`，或使用 `db.fetch(query) { rs -> ... }` 手动读取。
 - **组合能力**：支持一至三表、`Tuple2/3`。左右连接在 `on` 之后传播可空类型。`map` 后可接 `distinct`、`take`、`drop`。相关子查询通过层级与表位置绑定别名。
 - **行表达式**：每个 lambda 限单表达式，支持算术、比较、逻辑、`in`、区间、空值判断、`?.字段`、`?:`、插值、`@ScalarFunction` 和 `@AggFunction`。
-- **内联谓词**：`User.isAdult()` 这类函数可以在同一模块内跨文件复用，但插件无法展开其他模块或依赖 JAR 中的函数体。请使用顶层、非泛型、单表达式的 `inline` 函数，实参限常量或变量。
+- **复用行表达式**：使用同一模块内的顶层、非泛型、单表达式函数，返回标量。支持跨文件和嵌套调用，不展开其他模块或依赖 JAR 中的函数体。实参可传整行、直接列、常量或变量。递归和副作用不受支持；需要执行的 Kotlin 计算请先存入 `val` 再传入。封装了 `sum`、`lower` 等 SQL 专用函数的片段只能在 SQL 表达式中调用。
 - **检查**：[负例](examples/src/invalid/Invalid.kt) 在 K2 IR 阶段报错，包含行列号，不是 FIR/IDE 实时诊断。编译器不连接数据库，不验证实际表结构、自定义函数签名、数据约束或数值溢出。
 - **方言与版本**：使用 PostgreSQL 和 SQLite 验证，SQL 的 NULL、排序和数值语义以数据库为准。暂未实现窗口函数、`ALL/ANY`、`?.let`、`as?`、CTE、集合运算及写操作。插件依赖 Kotlin 2.5.0 内部 API，升级需复测。
