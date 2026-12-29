@@ -1,0 +1,213 @@
+@file:OptIn(org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI::class)
+
+package sqala.plugin
+
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.builders.irBoolean
+import org.jetbrains.kotlin.ir.builders.irString
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.*
+import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
+import org.jetbrains.kotlin.ir.types.*
+import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
+import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.ir.visitors.acceptVoid
+
+internal fun IrType.scalarKind(): String? = when (val fq = classFqName?.asString()) {
+    "kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long", "kotlin.Float",
+    "kotlin.Double", "kotlin.Short", "kotlin.Byte" -> fq.substringAfterLast('.')
+    else -> null
+}
+
+private val directions = mapOf(
+    "sqala.asc" to "ASC", "sqala.desc" to "DESC",
+    "sqala.ascNullsFirst" to "ASC NULLS FIRST", "sqala.descNullsLast" to "DESC NULLS LAST"
+)
+private val binary = mapOf(
+    IrStatementOrigin.GT to ">", IrStatementOrigin.GTEQ to ">=",
+    IrStatementOrigin.LT to "<", IrStatementOrigin.LTEQ to "<=",
+    IrStatementOrigin.PLUS to "+", IrStatementOrigin.MINUS to "-",
+    IrStatementOrigin.MUL to "*", IrStatementOrigin.DIV to "/", IrStatementOrigin.PERC to "%"
+)
+
+internal class ExpressionLowering(private val q: QueryLowering, private val clause: String) {
+    private val ir = q.ir
+    private val locals = mutableMapOf<IrValueSymbol, IrExpression>()
+    private var inAggregate = false
+
+    private fun op(kind: String, vararg args: IrExpression) =
+        q.runtime("sqlOp", ir.irString(kind), rest = args.toList())
+
+    fun translate(e: IrExpression): IrExpression = when (e) {
+        is IrConst -> if (e.value == null) op("NULL") else bind(e)
+        // A when subject can be referenced by several branches. IR nodes cannot be shared.
+        is IrGetValue -> locals[e.symbol]?.let { translate(it.deepCopyWithSymbols()) } ?: bind(e)
+        is IrCall -> call(e)
+        is IrConstructorCall -> {
+            if (clause != "map" || e.type.classOrNull?.owner?.isData != true || e.arguments.any { it == null }) {
+                throw SqlError(e, "Expected a data class projection with all arguments supplied")
+            }
+            op("tuple", *e.arguments.map { translate(it!!) }.toTypedArray())
+        }
+        is IrBlock -> block(e)
+        is IrWhen -> conditional(e)
+        is IrStringConcatenation -> e.arguments.map(::translate).reduce { left, right -> op("||", left, right) }
+        is IrTypeOperatorCall -> when (e.operator) {
+            IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL -> translate(e.argument)
+            else -> throw SqlError(e, "Unsupported SQL cast: " + e.operator)
+        }
+        else -> throw SqlError(e, "Unsupported expression in $clause: " + e::class.simpleName)
+    }
+
+    private fun call(e: IrCall): IrExpression {
+        val fn = e.symbol.owner
+        val name = fn.name.asString()
+        val fq = e.fqName
+        fun arg(i: Int) = translate(e.arg(i))
+        if (e.origin == IrStatementOrigin.GET_PROPERTY) {
+            val getter = fn.correspondingPropertySymbol?.owner
+            val row = e.arguments.firstOrNull()?.let(::resolve) as? IrGetValue
+            if (row != null && getter != null) {
+                q.field(row.symbol, getter.sqlName("Column") ?: getter.name.asString())?.let { return it }
+            }
+        }
+        if (fq == "sqala.tupleOf") {
+            if (clause !in setOf("map", "sortBy", "groupBy")) throw SqlError(e, "Unexpected tuple in $clause")
+            return op("tuple", *e.arguments.indices.map(::arg).toTypedArray())
+        }
+        directions[fq]?.let {
+            if (clause != "sortBy") throw SqlError(e, "Use $name only in sortBy")
+            return op(it, arg(0))
+        }
+        val aggregate = fn.sqlName("AggFunction")
+        val function = aggregate ?: fn.sqlName("ScalarFunction")
+        if (function != null) {
+            if (aggregate != null) {
+                if (clause !in setOf("map", "having", "sortBy")) {
+                    throw SqlError(e, "Aggregate $name is not allowed in `$clause`")
+                }
+                if (inAggregate) throw SqlError(e, "Nested aggregate $name is not allowed")
+                inAggregate = true
+            }
+            val args = e.arguments.indices.map(::arg)
+            if (aggregate != null) inAggregate = false
+            return q.runtime("sqlFunction", ir.irString(function), ir.irBoolean(aggregate != null), rest = args)
+        }
+        when {
+            fq == "sqala.like" -> return op("LIKE", arg(0), arg(1))
+            fq == "sqala.Query.asExpr" -> return q.runtime("sqlSubquery", q.lower(e.arg(0)), ir.irBoolean(true))
+            name == "EQEQ" -> return equality(e, false)
+            fq == "kotlin.Boolean.not" -> {
+                val inner = e.arg(0) as? IrCall
+                return if (inner?.symbol?.owner?.name?.asString() == "EQEQ") equality(inner, true)
+                else op("NOT", arg(0))
+            }
+            name == "contains" && e.origin in setOf(IrStatementOrigin.IN, IrStatementOrigin.NOT_IN) ->
+                return contains(e)
+            e.origin == IrStatementOrigin.UMINUS -> return op("negate", arg(0))
+            e.origin == IrStatementOrigin.UPLUS -> return arg(0)
+            e.origin == IrStatementOrigin.PLUS && e.type.isString() -> return op("||", arg(0), arg(1))
+        }
+        binary[e.origin]?.let { operator ->
+            // Comparable comparisons arrive as (left.compareTo(right) <op> 0).
+            val inner = e.arg(0) as? IrCall
+            if (inner != null && inner.origin == e.origin && inner.symbol.owner.name.asString() == "compareTo") {
+                return op(operator, translate(inner.arg(0)), translate(inner.arg(1)))
+            }
+            return op(operator, arg(0), arg(1))
+        }
+        q.inlineFragment(e)?.let { return translate(it) }
+        return bind(e)
+    }
+
+    private fun equality(e: IrCall, negated: Boolean): IrExpression {
+        val left = e.arg(0)
+        val right = e.arg(1)
+        val literal = (right as? IrConst) ?: (left as? IrConst)
+        if (literal != null && (literal.value == null || literal.value is Boolean)) {
+            val test = when (literal.value) { true -> "TRUE"; false -> "FALSE"; else -> "NULL" }
+            return op(if (negated) "IS NOT $test" else "IS $test", translate(if (literal === right) left else right))
+        }
+        val nullable = left.type.isNullable() || right.type.isNullable()
+        val kind = when {
+            nullable -> if (negated) "IS DISTINCT FROM" else "IS NOT DISTINCT FROM"
+            else -> if (negated) "<>" else "="
+        }
+        return op(kind, translate(left), translate(right))
+    }
+
+    private fun contains(e: IrCall): IrExpression {
+        val collection = e.arg(0)
+        val element = translate(e.arg(1))
+        return when {
+            collection is IrCall && collection.origin == IrStatementOrigin.RANGE ->
+                op("BETWEEN", element, translate(collection.arg(0)), translate(collection.arg(1)))
+            e.fqName == "sqala.Query.contains" ->
+                op("inQuery", element, q.runtime("sqlSubquery", q.lower(collection), ir.irBoolean(false)))
+            collection.type.classFqName?.asString() in setOf("kotlin.collections.List", "kotlin.collections.MutableList") -> {
+                checkExternal(collection)
+                q.runtime("sqlIn", element, collection)
+            }
+            else -> throw SqlError(e, "Expected a list, a closed range, or a projected query after in")
+        }
+    }
+
+    private fun resolve(e: IrExpression): IrExpression = when {
+        e is IrTypeOperatorCall && e.operator == IrTypeOperator.IMPLICIT_CAST -> resolve(e.argument)
+        e is IrGetValue && e.symbol in locals -> resolve(locals.getValue(e.symbol))
+        else -> e
+    }
+
+    // K2 stores the receiver of ?. and the left side of ?: in a temporary.
+    private fun block(e: IrBlock): IrExpression {
+        val temp = e.statements.firstOrNull() as? IrVariable
+        val branches = e.statements.lastOrNull() as? IrWhen
+        if (temp?.initializer == null || branches == null || e.statements.size != 2) {
+            throw SqlError(e, "Unsupported block in $clause")
+        }
+        locals[temp.symbol] = temp.initializer!!
+        return when (e.origin) {
+            IrStatementOrigin.ELVIS -> op("COALESCE", translate(temp.initializer!!), translate(branches.branches.first().result))
+            IrStatementOrigin.SAFE_CALL -> {
+                val access = branches.branches.last().result as? IrCall
+                if (access?.origin != IrStatementOrigin.GET_PROPERTY) throw SqlError(e, "Expected ?.property")
+                translate(access)
+            }
+            IrStatementOrigin.WHEN -> conditional(branches)
+            else -> throw SqlError(e, "Unsupported block in $clause")
+        }
+    }
+
+    private fun conditional(e: IrWhen): IrExpression {
+        val first = e.branches.first()
+        val last = e.branches.last()
+        return when (e.origin) {
+            IrStatementOrigin.ANDAND -> op("AND", translate(first.condition), translate(first.result))
+            IrStatementOrigin.OROR -> op("OR", translate(first.condition), translate(last.result))
+            else -> {
+                val args = e.branches.dropLast(1).flatMap { listOf(translate(it.condition), translate(it.result)) }
+                op("CASE", *(args + translate(last.result)).toTypedArray())
+            }
+        }
+    }
+
+    private fun bind(e: IrExpression): IrExpression {
+        if (e.type.scalarKind() == null) throw SqlError(e, "Unsupported SQL parameter type: " + e.type.classFqName)
+        checkExternal(e)
+        return q.runtime("sqlParam", e)
+    }
+
+    // Never move a reference to a removed lambda parameter into the surrounding method.
+    private fun checkExternal(e: IrExpression) {
+        e.acceptVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+            override fun visitGetValue(expression: IrGetValue) {
+                if (q.isRow(expression.symbol) || expression.symbol in locals) {
+                    throw SqlError(e, "Unsupported row expression in `$clause`; use an annotated SQL function")
+                }
+            }
+        })
+    }
+}
