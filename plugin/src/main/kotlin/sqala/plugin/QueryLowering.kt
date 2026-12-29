@@ -35,13 +35,19 @@ internal fun IrCall.arg(index: Int): IrExpression =
 internal class QueryLowering(
     private val context: IrPluginContext,
     private val file: IrFile,
-    root: IrCall
+    root: IrCall,
+    private val analysis: QueryAnalysis
 ) : IrTransformer<Unit>() {
     private val finder = context.finderForSource(file)
     val ir = DeclarationIrBuilder(context, file.symbol, root.startOffset, root.endOffset)
     private val scopes = mutableListOf<List<IrValueSymbol>>()
 
     fun lower(expression: IrExpression): IrExpression = expression.transform(this, Unit)
+
+    fun locate(code: IrExpression, at: IrExpression): IrExpression {
+        analysis.locate(code, file, at)
+        return code
+    }
 
     // K2's regular inliner runs later. Only expand simple, visible fragments here.
     // Do not duplicate calls with side effects when substituting an argument twice.
@@ -87,6 +93,7 @@ internal class QueryLowering(
     fun runtime(name: String, vararg args: IrExpression, rest: List<IrExpression>? = null): IrCall {
         val target = finder.findFunctions(CallableId(FqName("sqala"), Name.identifier(name))).single()
         return ir.irCall(target).apply {
+            analysis.generated[this] = name
             args.forEachIndexed { index, arg -> arguments[index] = arg }
             if (rest != null) {
                 val element = target.owner.parameters.last().varargElementType!!
@@ -96,9 +103,12 @@ internal class QueryLowering(
     }
 
     private fun table(call: IrCall): IrExpression {
-        val klass = call.typeArguments.singleOrNull()?.classOrNull?.owner
-            ?: throw SqlError(call, "Expected a concrete table type")
-        return ir.irString(klass.sqlName("Table") ?: klass.name.asString())
+        val type = call.typeArguments.singleOrNull()
+        val klass = type?.classOrNull?.owner ?: throw SqlError(call, "Expected a concrete table type")
+        if (type.scalarKind() != null) throw SqlError(call, "Expected a table model, not a scalar type")
+        val name = klass.sqlName("Table") ?: klass.name.asString()
+        if (name.isEmpty() || '\u0000' in name) throw SqlError(call, "Invalid SQL table name")
+        return ir.irString(name)
     }
 
     private fun typed(call: IrCall, result: IrCall): IrCall {
@@ -190,6 +200,7 @@ internal class QueryLowering(
     override fun visitCall(expression: IrCall, data: Unit): IrExpression {
         when (val clause = expression.queryClause) {
             null -> {
+                analysis.checkPagination(expression)
                 expression.transformChildren(this, data)
                 return expression
             }

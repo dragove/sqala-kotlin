@@ -270,7 +270,7 @@ WHERE (t1."id" = ?)
 
 ## 12 · 可空参数的相等比较
 
-可空变量用 `IS NOT DISTINCT FROM ?`，即使它这次的值为 null。直接写 `it.nick == null` 则生成 `IS NULL`。
+可空变量用 `IS NOT DISTINCT FROM`，值为 null 时显式转换占位符类型，避免 PostgreSQL 无法确定参数类型。直接写 `it.nick == null` 则生成 `IS NULL`。
 
 ```kotlin
 val nick: String? = null
@@ -280,7 +280,7 @@ val noNick = from<User>().filter { it.nick == nick }.sortBy { it.id }.map { it.n
 ```sql
 SELECT t0."name"
 FROM "users" t0
-WHERE (t0."nick" IS NOT DISTINCT FROM ?)
+WHERE (t0."nick" IS NOT DISTINCT FROM CAST(? AS TEXT))
 ORDER BY t0."id" ASC
 ```
 
@@ -311,13 +311,11 @@ WHERE (t0."name" = ?)
 
 ## 14 · 复用 inline 查询和谓词
 
-`olderThan` 是行表达式，需要展开函数体；返回查询的 `allUsers` 则不要求内联，也可以像用例 08 的 `activeUsers()` 一样用普通函数。
+`olderThan` 是行表达式，需要展开函数体；返回查询的 `allUsers` 则不要求内联，也可以像用例 08 的 `activeUsers()` 一样用普通函数。插件会自动抑制这两个函数的 `NOTHING_TO_INLINE` 编译警告。
 
 ```kotlin
-@Suppress("NOTHING_TO_INLINE")
 private inline fun allUsers() = from<User>()
 
-@Suppress("NOTHING_TO_INLINE")
 private inline fun olderThan(u: User, age: Int) = u.age > age
 
 val inlineQuery = allUsers().filter { olderThan(it, 30) }.sortBy { it.id }.map { it.name }
@@ -337,7 +335,7 @@ ORDER BY t0."id" ASC
 
 ## 15 · 多分支条件和跳过首行
 
-查询 lambda 内的 `when` 变为 CASE。单独 `drop` 使用 SQLite 的 `LIMIT -1 OFFSET ?`。
+查询 lambda 内的 `when` 变为 CASE。SQLite 要求 OFFSET 前有 LIMIT，而 PostgreSQL 拒绝负的 LIMIT。单独 `drop` 使用有符号 64 位整数上限兼容两者。
 
 ```kotlin
 val tier = from<Order>().sortBy { it.id }.map { o ->
@@ -353,7 +351,7 @@ val tier = from<Order>().sortBy { it.id }.map { o ->
 SELECT CASE WHEN ((t0."amount" / ?) = ?) THEN ? WHEN (((t0."amount" / ?) = ?) OR ((t0."amount" / ?) = ?)) THEN ? ELSE ? END
 FROM "orders" t0
 ORDER BY t0."id" ASC
-LIMIT -1 OFFSET ?
+LIMIT 9223372036854775807 OFFSET ?
 ```
 
 ```text

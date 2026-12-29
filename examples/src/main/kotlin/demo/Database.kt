@@ -26,8 +26,8 @@ fun Connection.seed() = createStatement().use { stmt ->
     stmt.execute("CREATE TABLE payments (order_id INTEGER, method TEXT)")
     stmt.execute("""
         INSERT INTO users VALUES
-        (1, 'Ada', 32, 1, 'A'), (2, 'Bob', 19, 1, NULL),
-        (3, 'Cai', 42, 0, NULL), (4, 'Dan', 16, 1, 'D')
+        (1, 'Ada', 32, TRUE, 'A'), (2, 'Bob', 19, TRUE, NULL),
+        (3, 'Cai', 42, FALSE, NULL), (4, 'Dan', 16, TRUE, 'D')
     """)
     stmt.execute("INSERT INTO orders(id, user_id, amount) VALUES (10, 1, 40), (11, 1, 80), (12, 2, 15), (13, 3, 90)")
     stmt.execute("INSERT INTO payments VALUES (10, 'cash'), (12, 'card')")

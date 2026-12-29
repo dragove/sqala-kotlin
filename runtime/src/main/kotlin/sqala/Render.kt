@@ -10,9 +10,7 @@ internal fun renderSql(plan: QueryPlan<*>): BoundSql {
     return BoundSql(renderer.select(plan.ast), renderer.params.toList())
 }
 
-private val identifier = Regex("[a-zA-Z_][a-zA-Z_0-9]*")
 private fun quote(name: String) = "\"" + name.replace("\"", "\"\"") + "\""
-private val directions = setOf("ASC", "DESC", "ASC NULLS FIRST", "DESC NULLS LAST")
 
 private class Renderer {
     val params = mutableListOf<Any?>()
@@ -33,13 +31,23 @@ private class Renderer {
             append(" ON " + expr(join.on))
         }
         if (q.filters.isNotEmpty()) append(" WHERE " + q.filters.joinToString(" AND ") { expr(it) })
-        if (q.groups.isNotEmpty()) append(" GROUP BY " + q.groups.joinToString { expr(it) })
+        // PostgreSQL compares parameter *positions*, not bound values. Reuse the
+        // projected expression rather than emitting a second set of placeholders.
+        fun positions(e: Expr): List<Int> =
+            if (!e.hasBindings()) emptyList() else q.projection.indices.filter { q.projection[it] == e }
+        if (q.groups.isNotEmpty()) append(" GROUP BY " + q.groups.joinToString { key ->
+            val matches = positions(key)
+            if (matches.isEmpty()) expr(key) else matches.joinToString { (it + 1).toString() }
+        })
         if (q.having.isNotEmpty()) append(" HAVING " + q.having.joinToString(" AND ") { expr(it) })
         if (q.orders.isNotEmpty()) append(" ORDER BY " + q.orders.joinToString { order ->
-            if (order is Op && order.kind in directions) expr(order) else expr(order) + " ASC"
+            val direction = if (order is Op && order.kind in directions) order.kind else "ASC"
+            val key = order.sortKey()
+            val column = positions(key).firstOrNull()?.let { (it + 1).toString() } ?: expr(key)
+            "$column $direction"
         })
         q.limit?.let { append(" LIMIT " + bind(it)) }
-        if (q.offset != null && q.limit == null) append(" LIMIT -1") // SQLite requires LIMIT before OFFSET.
+        if (q.offset != null && q.limit == null) append(" LIMIT " + Long.MAX_VALUE) // SQLite needs LIMIT; PostgreSQL rejects -1.
         q.offset?.let { append(" OFFSET " + bind(it)) }
         scopes.removeAt(scopes.lastIndex)
     }
@@ -54,10 +62,23 @@ private class Renderer {
             val alias = scopes[scopes.lastIndex - e.levelsUp][e.slot]
             alias + "." + quote(e.name)
         }
-        is Param -> bind(e.value)
+        is Param -> {
+            val marker = bind(e.value)
+            // setObject(null) alone cannot select an overload such as SUM(int).
+            val type = if (e.value != null) null else when (e.kind) {
+                "Byte", "Short" -> "SMALLINT"
+                "Int" -> "INTEGER"
+                "Long" -> "BIGINT"
+                "Float" -> "REAL"
+                "Double" -> "DOUBLE PRECISION"
+                "Boolean" -> "BOOLEAN"
+                "String" -> "TEXT"
+                else -> null
+            }
+            if (type == null) marker else "CAST($marker AS $type)"
+        }
         is Subquery -> "(" + select(e.query) + ")"
         is Expr.Function -> {
-            require(identifier.matches(e.name)) { "Invalid SQL function name: " + e.name }
             val args = if (e.name == "COUNT" && e.args.isEmpty()) "*" else e.args.joinToString { expr(it) }
             e.name + "(" + args + ")"
         }
@@ -73,6 +94,8 @@ private class Renderer {
                 "(" + arg(0) + " $op)"
             "NOT" -> "(NOT " + arg(0) + ")"
             "negate" -> "(-" + arg(0) + ")"
+            "text" -> "CAST(" + arg(0) + " AS TEXT)"
+            "nullableText" -> "COALESCE(CAST(" + arg(0) + " AS TEXT), 'null')"
             "NULL" -> "NULL"
             "emptyIn" -> "(1 = 0)"
             "IN" -> "(" + arg(0) + " IN (" + args.drop(1).joinToString { expr(it) } + "))"
@@ -86,7 +109,6 @@ private class Renderer {
                 }
                 append(" ELSE " + arg(args.lastIndex) + " END")
             }
-            in directions -> arg(0) + " " + op
             else -> error("Unsupported SQL operator: $op")
         }
     }

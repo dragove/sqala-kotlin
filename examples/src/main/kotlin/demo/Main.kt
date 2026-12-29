@@ -1,15 +1,14 @@
 package demo
 
+import java.sql.Connection
 import java.sql.DriverManager
 import sqala.*
 import sqala.jdbc.fetch
 
 fun activeUsers() = from<User>().filter { it.active == true }
 
-@Suppress("NOTHING_TO_INLINE")
 private inline fun allUsers() = from<User>()
 
-@Suppress("NOTHING_TO_INLINE")
 private inline fun olderThan(u: User, age: Int) = u.age > age
 
 fun search(minAge: Int?, ids: List<Int>): Query<Contact> {
@@ -18,7 +17,9 @@ fun search(minAge: Int?, ids: List<Int>): Query<Contact> {
     return filtered.sortBy { it.id }.map { Contact(it.id, it.name) }
 }
 
-fun main() = DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
+fun main(): Unit = DriverManager.getConnection("jdbc:sqlite::memory:").use(::verifyQueries)
+
+fun verifyQueries(db: Connection) {
     db.seed()
 
     val minAge = 18
@@ -153,9 +154,11 @@ fun main() = DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
     }
     check(db.fetch(orderCounts) == listOf(2L, 0L))
 
-    val groupedByAge = query.groupBy { it.age }.map { u ->
+    // A parameter may carry grouping keys the compiler cannot see.
+    fun countsFor(grouped: SelectQuery1<User>) = grouped.map { u ->
         orders.filter { it.userId == u.id }.map { count() }.asExpr()
     }
+    val groupedByAge = countsFor(query.groupBy { it.age })
     val groupError = runCatching { groupedByAge.render() }.exceptionOrNull()
     check(groupError is IllegalArgumentException && groupError.message?.contains("groupBy") == true)
     val groupedById = query.groupBy { it.id }.sortBy { it.id }.map { u ->
@@ -175,13 +178,10 @@ fun main() = DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
     // Direct SELECT * and explicit result mapping also work.
     val unprojected: Query<User> = from<User>().filter { it.id == 1 }
     check(db.fetch(unprojected) { rs -> rs.getString("name") } == listOf("Ada"))
-    check(runCatching {
-        from<Order>().groupBy { it.userId }.map { it.amount }.render()
-    }.exceptionOrNull()?.message?.contains("groupBy") == true)
-
-    // Construction succeeds. The same inner query is legal in IN, not as a scalar.
+    // The same inner query is legal in IN, but not as a scalar with a dynamic limit > 1.
     val buyerIds = orders.map { it.userId }
-    val multipleRows = query.map { buyerIds.asExpr() }
+    fun firstIds(n: Int) = query.map { buyerIds.take(n).asExpr() }
+    val multipleRows = firstIds(2)
     check(db.fetch(query.filter { it.id in buyerIds }) == listOf(ada))
     fun expectCardinalityError(action: () -> Unit) {
         val failure = runCatching(action).exceptionOrNull()
@@ -191,4 +191,5 @@ fun main() = DriverManager.getConnection("jdbc:sqlite::memory:").use { db ->
     expectCardinalityError { multipleRows.render() }
     expectCardinalityError { db.fetch(multipleRows) }
     expectCardinalityError { db.fetch(multipleRows) { it.getInt(1) } }
+    db.verifySemantics()
 }

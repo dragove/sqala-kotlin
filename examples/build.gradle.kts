@@ -7,10 +7,25 @@ plugins {
 
 val sqalaPlugin = configurations.create("sqalaPlugin")
 configurations.named("kotlinCompilerPluginClasspathMain") { extendsFrom(sqalaPlugin) }
+configurations.named("kotlinCompilerPluginClasspathTest") { extendsFrom(sqalaPlugin) }
 
 dependencies {
     implementation(project(":jdbc"))
     runtimeOnly("org.xerial:sqlite-jdbc:3.53.1.0")
+
+    testImplementation(kotlin("test-junit"))
+    testImplementation("io.zonky.test:embedded-postgres:2.2.3") {
+        exclude(group = "io.zonky.test.postgres")
+    }
+    val os = System.getProperty("os.name").lowercase().let {
+        when {
+            it.startsWith("mac") -> "darwin"
+            it.startsWith("windows") -> "windows"
+            else -> "linux"
+        }
+    }
+    val arch = if (System.getProperty("os.arch") in setOf("aarch64", "arm64")) "arm64v8" else "amd64"
+    testRuntimeOnly("io.zonky.test.postgres:embedded-postgres-binaries-$os-$arch:18.7.0")
 
     // KGP supplies -Xplugin and tracks the plugin JAR as a compileKotlin input.
     sqalaPlugin(project(":plugin")) {
@@ -23,12 +38,12 @@ application {
 }
 
 // Verify the generated IR as well as the SQL results.
-kotlin.compilerOptions.freeCompilerArgs.add("-Xverify-ir=error")
+kotlin.compilerOptions.freeCompilerArgs.addAll("-Xverify-ir=error", "-Xwarning-level=NOTHING_TO_INLINE:error")
 
 // Compile a deliberately invalid file separately. A random compilation failure is not a pass.
 val checkDiagnostics = tasks.register<JavaExec>("checkDiagnostics") {
     val dsl = configurations.compileClasspath.get()
-    val invalid = file("src/invalid/Invalid.kt")
+    val invalid = file("src/invalid")
     val output = layout.buildDirectory.dir("invalid")
     val log = ByteArrayOutputStream()
     dependsOn(dsl, sqalaPlugin)
@@ -37,15 +52,28 @@ val checkDiagnostics = tasks.register<JavaExec>("checkDiagnostics") {
     isIgnoreExitValue = true
     errorOutput = log
     doFirst {
-        args("-no-stdlib", "-no-reflect", "-classpath", dsl.asPath, "-Xplugin=" + sqalaPlugin.singleFile,
+        args("-no-stdlib", "-no-reflect", "-Xrender-internal-diagnostic-names", "-Xreport-all-warnings",
+             "-classpath", dsl.asPath, "-Xplugin=" + sqalaPlugin.singleFile,
              "-d", output.get().asFile, invalid)
     }
     doLast {
         val errors = log.toString()
-        val expected = listOf("Aggregate count is not allowed", "Nested aggregate max",
-            "Unsupported row expression", "Use desc only in sortBy", "Row reference escaped")
-        check(executionResult.get().exitValue == 1 && expected.all { "sqala: $it" in errors }) { errors }
-        logger.lifecycle("Verified " + expected.size + " expected sqala compiler errors")
+        // Each marker pins a message prefix to the offending token, not just the file.
+        val marker = Regex("// (error|warning)@([0-9]+): (.+)")
+        val expected = invalid.listFiles()!!.flatMap { source ->
+            source.readLines().mapIndexedNotNull { line, code ->
+                marker.find(code)?.destructured?.let { (severity, column, message) ->
+                    val diagnostic = if (severity == "warning") "[$message]" else "sqala: $message"
+                    "${source.name}:${line + 1}:$column: $severity: $diagnostic"
+                }
+            }
+        }
+        val missing = expected.filterNot { it in errors }
+        check(executionResult.get().exitValue == 1 && expected.isNotEmpty() && missing.isEmpty() &&
+            errors.lineSequence().count { ": error:" in it || ": warning: [NOTHING_TO_INLINE]" in it } == expected.size) {
+            "Missing diagnostics: " + missing.joinToString("\n") + "\nCompiler output:\n" + errors
+        }
+        logger.lifecycle("Verified ${expected.size} diagnostics including file, line and column")
     }
 }
 

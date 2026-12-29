@@ -5,6 +5,7 @@ package sqala.plugin
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.builders.irBoolean
 import org.jetbrains.kotlin.ir.builders.irString
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
@@ -14,6 +15,7 @@ import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.ir.visitors.acceptVoid
+import sqala.functionName
 
 internal fun IrType.scalarKind(): String? = when (val fq = classFqName?.asString()) {
     "kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long", "kotlin.Float",
@@ -35,12 +37,16 @@ private val binary = mapOf(
 internal class ExpressionLowering(private val q: QueryLowering, private val clause: String) {
     private val ir = q.ir
     private val locals = mutableMapOf<IrValueSymbol, IrExpression>()
-    private var inAggregate = false
+    private var enclosingAggregate: String? = null
 
     private fun op(kind: String, vararg args: IrExpression) =
         q.runtime("sqlOp", ir.irString(kind), rest = args.toList())
 
-    fun translate(e: IrExpression): IrExpression = when (e) {
+    private var inlineSite: IrCall? = null
+
+    fun translate(e: IrExpression): IrExpression = q.locate(expression(e), inlineSite ?: e)
+
+    private fun expression(e: IrExpression): IrExpression = when (e) {
         is IrConst -> if (e.value == null) op("NULL") else bind(e)
         // A when subject can be referenced by several branches. IR nodes cannot be shared.
         is IrGetValue -> locals[e.symbol]?.let { translate(it.deepCopyWithSymbols()) } ?: bind(e)
@@ -53,7 +59,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
         }
         is IrBlock -> block(e)
         is IrWhen -> conditional(e)
-        is IrStringConcatenation -> e.arguments.map(::translate).reduce { left, right -> op("||", left, right) }
+        is IrStringConcatenation -> e.arguments.mapIndexed(::textPart).reduce { left, right -> op("||", left, right) }
         is IrTypeOperatorCall -> when (e.operator) {
             IrTypeOperator.IMPLICIT_CAST, IrTypeOperator.IMPLICIT_NOTNULL -> translate(e.argument)
             else -> throw SqlError(e, "Unsupported SQL cast: " + e.operator)
@@ -70,7 +76,15 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
             val getter = fn.correspondingPropertySymbol?.owner
             val row = e.arguments.firstOrNull()?.let(::resolve) as? IrGetValue
             if (row != null && getter != null) {
-                q.field(row.symbol, getter.sqlName("Column") ?: getter.name.asString())?.let { return it }
+                val column = getter.sqlName("Column")
+                q.field(row.symbol, column ?: getter.name.asString())?.let { field ->
+                    if (column == null && fn.origin != IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR && fn.body != null) {
+                        throw SqlError(e, "Computed property ${getter.name} is not a column; use an inline expression")
+                    }
+                    if (column != null && (column.isEmpty() || '\u0000' in column)) throw SqlError(e, "Invalid SQL column name")
+                    if (e.type.scalarKind() == null) throw SqlError(e, "Unsupported SQL column type for ${getter.name}")
+                    return field
+                }
             }
         }
         if (fq == "sqala.tupleOf") {
@@ -84,20 +98,32 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
         val aggregate = fn.sqlName("AggFunction")
         val function = aggregate ?: fn.sqlName("ScalarFunction")
         if (function != null) {
+            if (!functionName.matches(function)) throw SqlError(e, "Invalid SQL function name: $function")
+            if (fq in setOf("sqala.min", "sqala.max") && e.type.scalarKind() == "Boolean") {
+                throw SqlError(e, "PostgreSQL does not support $function(Boolean); use BOOL_AND or BOOL_OR")
+            }
             if (aggregate != null) {
                 if (clause !in setOf("map", "having", "sortBy")) {
                     throw SqlError(e, "Aggregate $name is not allowed in `$clause`")
                 }
-                if (inAggregate) throw SqlError(e, "Nested aggregate $name is not allowed")
-                inAggregate = true
+                if (enclosingAggregate != null) throw SqlError(e, "Nested aggregate $name is not allowed inside $enclosingAggregate")
+                enclosingAggregate = name
             }
-            val args = e.arguments.indices.map(::arg)
-            if (aggregate != null) inAggregate = false
+            val args = e.arguments.indices.map { index ->
+                val value = e.arg(index)
+                if (value is IrConst && value.value == null && fq in setOf("sqala.sum", "sqala.avg")) {
+                    q.runtime("sqlParam", value, ir.irString("Int"))
+                } else arg(index)
+            }
+            if (aggregate != null) enclosingAggregate = null
             return q.runtime("sqlFunction", ir.irString(function), ir.irBoolean(aggregate != null), rest = args)
         }
         when {
             fq == "sqala.like" -> return op("LIKE", arg(0), arg(1))
-            fq == "sqala.Query.asExpr" -> return q.runtime("sqlSubquery", q.lower(e.arg(0)), ir.irBoolean(true))
+            fq == "sqala.Query.asExpr" -> {
+                if (e.type.scalarKind() == null) throw SqlError(e, "A subquery must project one scalar column with map")
+                return q.runtime("sqlSubquery", q.lower(e.arg(0)), ir.irBoolean(true))
+            }
             name == "EQEQ" -> return equality(e, false)
             fq == "kotlin.Boolean.not" -> {
                 val inner = e.arg(0) as? IrCall
@@ -108,9 +134,17 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
                 return contains(e)
             e.origin == IrStatementOrigin.UMINUS -> return op("negate", arg(0))
             e.origin == IrStatementOrigin.UPLUS -> return arg(0)
-            e.origin == IrStatementOrigin.PLUS && e.type.isString() -> return op("||", arg(0), arg(1))
+            e.origin == IrStatementOrigin.PLUS && e.type.isString() ->
+                return op("||", textPart(0, e.arg(0)), textPart(1, e.arg(1)))
         }
         binary[e.origin]?.let { operator ->
+            if (operator == "/" || operator == "%") {
+                val divisor = (e.arg(1) as? IrConst)?.value as? Number
+                if (divisor?.toDouble() == 0.0) throw SqlError(e.arg(1), "Division by zero in SQL expression")
+            }
+            if (operator == "%" && e.type.scalarKind() in setOf("Float", "Double")) {
+                throw SqlError(e, "PostgreSQL does not support % on floating-point values")
+            }
             // Comparable comparisons arrive as (left.compareTo(right) <op> 0).
             val inner = e.arg(0) as? IrCall
             if (inner != null && inner.origin == e.origin && inner.symbol.owner.name.asString() == "compareTo") {
@@ -118,8 +152,29 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
             }
             return op(operator, arg(0), arg(1))
         }
-        q.inlineFragment(e)?.let { return translate(it) }
+        q.inlineFragment(e)?.let {
+            val previous = inlineSite
+            inlineSite = previous ?: e
+            try {
+                return translate(it)
+            } catch (error: SqlError) {
+                throw SqlError(e, error.message.orEmpty())
+            } finally {
+                inlineSite = previous
+            }
+        }
         return bind(e)
+    }
+
+    // PostgreSQL needs at least one text operand for ||. Kotlin string templates
+    // also stringify null instead of making the entire concatenation NULL.
+    private fun textPart(index: Int, e: IrExpression): IrExpression {
+        val value = translate(e)
+        return when {
+            e.type.isNullable() -> op("nullableText", value)
+            index == 0 && !e.type.isString() -> op("text", value)
+            else -> value
+        }
     }
 
     private fun equality(e: IrCall, negated: Boolean): IrExpression {
@@ -144,9 +199,16 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
         return when {
             collection is IrCall && collection.origin == IrStatementOrigin.RANGE ->
                 op("BETWEEN", element, translate(collection.arg(0)), translate(collection.arg(1)))
-            e.fqName == "sqala.Query.contains" ->
-                op("inQuery", element, q.runtime("sqlSubquery", q.lower(collection), ir.irBoolean(false)))
+            e.fqName == "sqala.Query.contains" -> {
+                if (e.arg(1).type.scalarKind() == null) throw SqlError(e, "IN requires a scalar column")
+                val query = q.runtime("sqlSubquery", q.lower(collection), ir.irBoolean(false))
+                op("inQuery", element, q.locate(query, e))
+            }
             collection.type.classFqName?.asString() in setOf("kotlin.collections.List", "kotlin.collections.MutableList") -> {
+                val kind = (collection.type as? IrSimpleType)?.arguments?.singleOrNull()?.typeOrNull?.scalarKind()
+                if (kind == null || kind != e.arg(1).type.scalarKind()) {
+                    throw SqlError(collection, "IN requires a list of the same scalar type as the tested expression")
+                }
                 checkExternal(collection)
                 q.runtime("sqlIn", element, collection)
             }
@@ -181,6 +243,7 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
     }
 
     private fun conditional(e: IrWhen): IrExpression {
+        if (e.type.scalarKind() == null) throw SqlError(e, "SQL CASE branches must have one scalar result type")
         val first = e.branches.first()
         val last = e.branches.last()
         return when (e.origin) {
@@ -194,15 +257,23 @@ internal class ExpressionLowering(private val q: QueryLowering, private val clau
     }
 
     private fun bind(e: IrExpression): IrExpression {
-        if (e.type.scalarKind() == null) throw SqlError(e, "Unsupported SQL parameter type: " + e.type.classFqName)
+        val kind = e.type.scalarKind() ?: throw SqlError(e, "Unsupported SQL parameter type: " + e.type.classFqName)
         checkExternal(e)
-        return q.runtime("sqlParam", e)
+        return q.runtime("sqlParam", e, ir.irString(kind))
     }
 
     // Never move a reference to a removed lambda parameter into the surrounding method.
     private fun checkExternal(e: IrExpression) {
         e.acceptVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) = element.acceptChildrenVoid(this)
+            override fun visitCall(expression: IrCall) {
+                if (expression.isSqlMarker() || expression.queryClause != null ||
+                    expression.symbol.owner.sqlName("AggFunction") != null ||
+                    expression.symbol.owner.sqlName("ScalarFunction") != null) {
+                    throw SqlError(expression, "SQL expressions cannot be evaluated as Kotlin parameters")
+                }
+                expression.acceptChildrenVoid(this)
+            }
             override fun visitGetValue(expression: IrGetValue) {
                 if (q.isRow(expression.symbol) || expression.symbol in locals) {
                     throw SqlError(e, "Unsupported row expression in `$clause`; use an annotated SQL function")
